@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
 import {promisify} from 'node:util';
+import type http from 'node:http';
 import type net from 'node:net';
 import type {ExecutionContext} from 'ava';
 
@@ -12,6 +13,20 @@ export type Http2RequestHandler = (
 	headers: http2.IncomingHttpHeaders,
 ) => void;
 
+export type Http1RequestHandler = (
+	request: http2.Http2ServerRequest | http.IncomingMessage,
+	response: http2.Http2ServerResponse | http.ServerResponse,
+) => void;
+
+export type Http2TestServerOptions = {
+	/**
+	 * Also accept HTTP/1.1 connections (sets `allowHTTP1: true`). Required when the
+	 * client may negotiate http/1.1, for example an undici `ProxyAgent` tunnelling
+	 * over CONNECT. Defaults to `false` so plain h2 tests keep asserting `h2` ALPN.
+	 */
+	allowHttp1?: boolean;
+};
+
 export type ExtendedHttp2TestServer = {
 	server: http2.Http2SecureServer;
 	url: string;
@@ -19,6 +34,8 @@ export type ExtendedHttp2TestServer = {
 	key: Uint8Array;
 	cert: Uint8Array;
 	on: (handler: Http2RequestHandler) => void;
+	/** Register a handler for HTTP/1.1 requests (only fires when `allowHttp1` is set). */
+	onHttp1: (handler: Http1RequestHandler) => void;
 	close: () => Promise<void>;
 };
 
@@ -30,7 +47,10 @@ export type ExtendedHttp2TestServer = {
  *
  * If `t` is provided, teardown is registered automatically.
  */
-export async function createHttp2TestServer(t?: ExecutionContext): Promise<ExtendedHttp2TestServer> {
+export async function createHttp2TestServer(
+	t?: ExecutionContext,
+	options: Http2TestServerOptions = {},
+): Promise<ExtendedHttp2TestServer> {
 	const temporaryDir = os.tmpdir();
 	const id = Math.floor(Math.random() * 1e9).toString(36);
 	const keyPath = path.join(temporaryDir, `ky-test-${id}.key`);
@@ -65,12 +85,25 @@ export async function createHttp2TestServer(t?: ExecutionContext): Promise<Exten
 		fs.unlinkSync(certPath);
 	} catch {}
 
-	const server = http2.createSecureServer({key, cert});
+	const server = http2.createSecureServer({key, cert, allowHTTP1: options.allowHttp1 ?? false});
 	const handlers: Http2RequestHandler[] = [];
+	const http1Handlers: Http1RequestHandler[] = [];
 
 	server.on('stream', (stream, headers) => {
 		for (const handler of handlers) {
 			handler(stream, headers);
+		}
+	});
+
+	// Fires for HTTP/1.1 requests when `allowHTTP1` is enabled. The `stream` event
+	// only covers h2, so http/1.1 needs this separate path.
+	server.on('request', (request, response) => {
+		if (request.httpVersionMajor === 2) {
+			return;
+		}
+
+		for (const handler of http1Handlers) {
+			handler(request, response);
 		}
 	});
 
@@ -100,6 +133,9 @@ export async function createHttp2TestServer(t?: ExecutionContext): Promise<Exten
 		cert,
 		on(handler: Http2RequestHandler) {
 			handlers.push(handler);
+		},
+		onHttp1(handler: Http1RequestHandler) {
+			http1Handlers.push(handler);
 		},
 		close,
 	};
